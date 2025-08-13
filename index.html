@@ -1,0 +1,177 @@
+import logging
+import sqlite3
+from aiogram import Bot, Dispatcher, types
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.utils import executor
+
+API_TOKEN = "PASTE_YOUR_BOT_TOKEN_HERE"
+ADMIN_ID = 123456789  # তোমার Telegram numeric user id
+DB_PATH = "self_clip_bot.db"
+MONETAG_LINK = "https://libtl.com/show_9706183"
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=API_TOKEN)
+dp = Dispatcher(bot)
+
+# ---------- DB INIT ----------
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS polls (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            is_open INTEGER NOT NULL DEFAULT 1
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS options (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            poll_id INTEGER NOT NULL,
+            opt_text TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS votes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            poll_id INTEGER NOT NULL,
+            option_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            UNIQUE(poll_id, user_id)
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS earnings (
+            user_id INTEGER PRIMARY KEY,
+            daily REAL DEFAULT 0
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+# ---------- DB HELPERS ----------
+def create_poll(title, options_list):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("INSERT INTO polls (title) VALUES (?)", (title,))
+    poll_id = cur.lastrowid
+    for opt in options_list:
+        cur.execute("INSERT INTO options (poll_id,opt_text) VALUES (?,?)", (poll_id,opt))
+    conn.commit()
+    conn.close()
+    return poll_id
+
+def get_poll(poll_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT id,title,is_open FROM polls WHERE id=?", (poll_id,))
+    r = cur.fetchone()
+    conn.close()
+    return r
+
+def get_options(poll_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT id,opt_text FROM options WHERE poll_id=?", (poll_id,))
+    r = cur.fetchall()
+    conn.close()
+    return r
+
+def vote(poll_id, option_id, user_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT is_open FROM polls WHERE id=?", (poll_id,))
+    r = cur.fetchone()
+    if not r or r[0]==0:
+        conn.close()
+        return False
+    try:
+        cur.execute("INSERT INTO votes (poll_id,option_id,user_id) VALUES (?,?,?)",(poll_id,option_id,user_id))
+        conn.commit()
+    except sqlite3.IntegrityError:
+        cur.execute("UPDATE votes SET option_id=? WHERE poll_id=? AND user_id=?",(option_id,poll_id,user_id))
+        conn.commit()
+    # increment daily earnings
+    cur.execute("INSERT INTO earnings(user_id,daily) VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET daily=daily+1",(user_id,1))
+    conn.commit()
+    conn.close()
+    return True
+
+def tally(poll_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT options.id, options.opt_text, COUNT(votes.id) FROM options LEFT JOIN votes ON options.id=votes.option_id AND votes.poll_id=? WHERE options.poll_id=? GROUP BY options.id",(poll_id,poll_id))
+    r = cur.fetchall()
+    conn.close()
+    return r
+
+def get_user_earning(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT daily FROM earnings WHERE user_id=?", (user_id,))
+    r = cur.fetchone()
+    conn.close()
+    return r[0] if r else 0
+
+# ---------- KEYBOARD ----------
+def make_poll_keyboard(poll_id):
+    opts = get_options(poll_id)
+    kb = InlineKeyboardMarkup(row_width=1)
+    for opt in opts:
+        kb.add(InlineKeyboardButton(text=opt[1], callback_data=f"vote|{poll_id}|{opt[0]}"))
+    # Monetag ad button
+    kb.add(InlineKeyboardButton(text="💰 Monetag এড দেখুন", url=MONETAG_LINK))
+    # Withdraw options
+    kb.add(InlineKeyboardButton(text="💸 Bkash", callback_data="withdraw|bkash"))
+    kb.add(InlineKeyboardButton(text="💸 Nagad", callback_data="withdraw|nagad"))
+    return kb
+
+# ---------- HANDLERS ----------
+@dp.message_handler(commands=["start"])
+async def start_cmd(message: types.Message):
+    await message.reply("👋 হ্যালো! ভোট বট-এ স্বাগতম।")
+
+@dp.message_handler(commands=["createpoll"])
+async def createpoll_cmd(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        await message.reply("⚠️ অনুমতি নেই।")
+        return
+    payload = message.text.partition(" ")[2]
+    if not payload:
+        await message.reply("ভুল ফরম্যাট। উদাহরণ:\n/createpoll সেরা ভিডিও;Youtube;TikTok;Facebook")
+        return
+    parts = [p.strip() for p in payload.split(";") if p.strip()]
+    if len(parts)<2:
+        await message.reply("কমপক্ষে ২টি অপশন লাগবে।")
+        return
+    poll_id = create_poll(parts[0], parts[1:])
+    kb = make_poll_keyboard(poll_id)
+    await message.reply(f"✅ পোল তৈরি হলো:\n*{parts[0]}*", reply_markup=kb, parse_mode="Markdown")
+
+@dp.callback_query_handler(lambda c: c.data.startswith("vote|"))
+async def callback_vote(cb: types.CallbackQuery):
+    _, poll_id, option_id = cb.data.split("|")
+    vote(int(poll_id), int(option_id), cb.from_user.id)
+    # send tally + earnings
+    rows = tally(int(poll_id))
+    total = sum(r[2] for r in rows)
+    text = f"📊 ফলাফল:\n"
+    for r in rows:
+        percent = (r[2]/total*100) if total>0 else 0
+        text += f"{r[1]} — {r[2]} ({percent:.1f}%)\n"
+    earning = get_user_earning(cb.from_user.id)
+    text += f"\n💰 তোমার ডেইলি আর্নিং: {earning} টাক্স"
+    await bot.edit_message_text(chat_id=cb.message.chat.id,
+                                message_id=cb.message.message_id,
+                                text=text,
+                                reply_markup=make_poll_keyboard(int(poll_id)))
+
+@dp.callback_query_handler(lambda c: c.data.startswith("withdraw|"))
+async def callback_withdraw(cb: types.CallbackQuery):
+    method = cb.data.split("|")[1]
+    await cb.answer(f"🔹 উইথড্রো করতে: {method} ব্যবহার করুন", show_alert=True)
+
+# ---------- RUN ----------
+if __name__=="__main__":
+    init_db()
+    executor.start_polling(dp, skip_updates=True)
